@@ -1,0 +1,138 @@
+# qssi-migrate config: OEM QSSI (AOSP 16 + Qualcomm + OEM) -> Google AOSP 17, CTS on Cuttlefish.
+#
+# Values marked VERIFY depend on your release drops. Check AOSP 17 tags with:
+#   git ls-remote --tags https://android.googlesource.com/platform/manifest | grep android-17
+# Get flat manifests (recommended, resolves includes/extend-project) with:
+#   repo manifest -r -o inputs/oem-qssi-16.xml        (inside the synced OEM tree)
+
+[migration]
+name = "oem-qssi-a16-to-a17"
+workdir = "/data/migration/work"     # git workspaces, worktrees, state, reports (needs space)
+jobs = 16                            # projects processed in parallel
+branch = "migration/android-17"      # branch created in every migrated project
+default_method = "replay"            # replay | squash | merge | pin | upstream | drop
+
+# ---- migration path per project (first match wins; CLI --method GLOB=METHOD overrides) -------
+# Example: frameworks/base. It carries the biggest, most conflict-prone stack.
+#   replay  : one commit per downstream patch on top of AOSP 17 (best review/bisect, most rounds)
+#   squash  : fold the carried patches into one commit, port that (one conflict round per file)
+#   merge   : merge AOSP 17 into the downstream branch (keeps downstream SHAs/history)
+#   pin     : keep the downstream revision as-is (temporary; not migrated)
+#   upstream: drop the downstream delta, take vanilla AOSP 17
+#   drop    : leave the project out of the migrated manifest
+[[path]]
+match = "frameworks/base"
+method = "replay"
+note = "keep per-patch history for review; switch to squash if the conflict rounds explode"
+
+[[path]]
+match = ["packages/apps/Car/*", "packages/services/Car"]
+method = "replay"
+
+# [[path]]
+# match = "external/chromium-webview"
+# method = "upstream"
+
+[source]                                  # the OEM QSSI Android 16 tree
+manifest = "inputs/oem-qssi-16.xml"
+tree = "/src/oem-qssi-16"                 # synced checkout (never modified)
+# url_template = "ssh://gerrit.oem.example:29418/{name}"   # alternative to a checkout
+# map OEM Gerrit names to AOSP names when they differ (path matching is tried first)
+name_map = [{ pattern = "^oem/aosp/", replace = "" }]
+
+[aosp]
+base_manifest = "inputs/aosp-16.xml"      # AOSP release the QSSI is based on (VERIFY tag)
+target_manifest = "inputs/aosp-17.xml"    # Google AOSP 17 release manifest
+base_ref = "refs/tags/android-16.0.0_r4"  # VERIFY: used when a manifest entry has no revision
+target_ref = "refs/tags/android-17.0.0_r1"  # VERIFY
+url_template = "https://android.googlesource.com/{name}"   # or a local mirror: /mirror/aosp/{name}.git
+
+# ---- SoC vendor (Qualcomm) QSSI releases --------------------------------------------------
+# With these manifests, vendor/qcom/* etc. projects (not in AOSP) are migrated onto Qualcomm's
+# new revision. Without a target manifest they are pinned and reported.
+[vendor]
+name = "qualcomm"
+base_manifest = "inputs/qssi-16.xml"      # Qualcomm LA.QSSI.16.x release the OEM tree is based on
+target_manifest = "inputs/qssi-17.xml"    # Qualcomm LA.QSSI.17.x drop, if you have it
+url_template = "https://git.codelinaro.org/clo/la/{name}"   # or your internal QC mirror
+as_target = false   # true: AOSP projects are rebased on Qualcomm's 17 revision (product migration)
+                    # false: rebased on Google AOSP 17 with QC patches replayed (Cuttlefish/CTS)
+# name_map = [{ pattern = "^oem/qcom/", replace = "" }]
+
+# ---- provenance layers: classify every downstream commit (first match wins) --------------
+[[layers]]
+name = "qualcomm"
+author_email = ['@qti\.qualcomm\.com$', '@quicinc\.com$', '@codeaurora\.org$', '@qualcomm\.com$']
+subject = ['^\[?(QC|QCOM|CAF)\b']
+policy = "carry"          # carry | drop | report
+
+[[layers]]
+name = "oem"
+author_email = ['@oem\.example$']   # put your OEM email domains here
+policy = "carry"
+
+[[layers]]
+name = "aosp-unreleased"           # Google commits that are neither in AOSP 16 nor 17
+author_email = ['@google\.com$', '@android\.com$']
+policy = "report"
+
+[policy]
+default_layer_policy = "carry"   # for commits that match no layer
+drop_paths = []                  # projects excluded from the migration entirely
+cherry_pick_x = true             # add "(cherry picked from ...)" for traceability
+on_conflict = "skip"             # skip: record + continue | stop: leave worktree mid-conflict
+
+# ---- conflict resolution -------------------------------------------------------------------
+[resolver]
+# override   : reviewed replacement patches in overrides_dir/<path>/<sha>.patch (humans or agents)
+# strategies : retry the pick with histogram diff / whitespace-insensitive merge
+# llm        : Copilot resolves each conflict hunk (structured output, confidence-gated)
+# agent      : Copilot agent session confined to the project worktree (handles renames, moves)
+# command    : any external resolver (e.g. another agent CLI), see README
+chain = ["override", "strategies", "llm", "agent"]
+overrides_dir = "overrides"
+llm_min_confidence = "medium"
+agent_allow_shell = false
+# verify_command = "bpfmt -d . >/dev/null"   # run after every AI resolution; failure rejects it
+
+[llm]
+backend = "copilot"              # copilot (GitHub Copilot SDK) | anthropic
+# model = "..."                  # a model enabled for your Copilot org; unset = org default
+reasoning_effort = "high"
+timeout = 900
+max_parallel_sessions = 4
+# github_token_env = "COPILOT_GITHUB_TOKEN"   # else the logged-in Copilot CLI user is used
+
+[rules]
+files = ["builtin:a16_to_a17"]   # add your own TOML rule files here
+
+[output]                          # where migrated branches live (for migrated.xml / push)
+remote_name = "oem"
+fetch = "ssh://gerrit.oem.example:29418"
+push_url_template = "ssh://gerrit.oem.example:29418/{name}"
+keep_downstream_removals = true
+
+# ---- Cuttlefish test build (a *profile*: does not change what is migrated) --------------
+[build]
+tree = "/src/aosp-17"            # vanilla `repo sync` of target_manifest; assemble writes into it
+lunch = "aosp_cf_x86_64_auto-trunk_staging-userdebug"   # VERIFY for AOSP 17 (or aosp_cf_x86_64_phone-...)
+targets = ["dist", "cts"]        # drop "cts" if you use Google's released CTS zip
+# SoC-specific projects cannot build/run on Cuttlefish: excluded from the test build only.
+exclude_paths = ["vendor/qcom/*", "device/qcom/*", "hardware/qcom/*", "vendor/qcom-opensource/*"]
+fix_iterations = 2               # agent build-fix rounds (0 = off); each fix is its own commit
+fixer = "agent"                  # agent (Copilot) | command
+# fix_command = "my-fixer --project $QM_PROJECT"   # gets the error excerpt on stdin
+
+[cuttlefish]
+launcher = "launch_cvd"          # launch_cvd | cvd
+args = ["--cpus=8", "--memory_mb=16384"]
+instance = 1                     # adb serial 0.0.0.0:6520
+boot_timeout = 900
+
+[cts]
+# tradefed = "/opt/android-cts/tools/cts-tradefed"   # Google's CTS 17 zip; default: built in tree
+plan = "cts"
+modules = ["CtsCarTestCases", "CtsCarBuiltinApiTestCases", "CtsPermissionTestCases",
+           "CtsOsTestCases", "CtsAppTestCases", "CtsSecurityTestCases", "CtsContentTestCases"]
+shards = 1
+# baseline = "baselines/aosp17-vanilla-cf/test_result.xml"   # same run on vanilla AOSP 17 Cuttlefish

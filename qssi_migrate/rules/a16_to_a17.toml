@@ -1,0 +1,108 @@
+# Built-in static checks for moving downstream code from Android 16 to Android 17.
+#
+# Scope: only downstream-owned code is scanned: files touched by carried patches in AOSP
+# projects, and whole downstream-only / vendor projects. Every finding is a review pointer,
+# not proof of breakage. Rules marked "verify" depend on values of the exact AOSP 17 release
+# you target; check them against that release (build/release, system/sepolicy, VINTF) and
+# adjust in your own rules file. Add rules with [rules] files = ["builtin:a16_to_a17", "my.toml"].
+#
+# Fields: id, severity (error|warning|info), files (globs), pattern (Python regex, MULTILINE),
+#         type (regex | exists | elf_alignment), message, fix_replace (optional autofix).
+
+[[rule]]
+id = "sdk-level-pin"
+severity = "warning"
+files = ["**/Android.bp", "**/*.mk", "**/AndroidManifest.xml", "**/build.gradle*"]
+pattern = '(target_sdk_version|compile_sdk_version|min_sdk_version)\s*:\s*"36"|android:(targetSdkVersion|compileSdkVersion)="36"|LOCAL_(SDK|TARGET_SDK)_VERSION\s*:?=\s*36\b'
+message = "API level 36 (Android 16) is pinned. Android 17 is a new API level: review target/compile SDK pins and the Android 17 behavior changes for apps that target it."
+
+[[rule]]
+id = "vintf-fcm-level"
+severity = "warning"
+files = ["**/manifest*.xml", "**/compatibility_matrix*.xml", "**/*.mk", "**/BoardConfig*.mk"]
+pattern = 'target-level="202504"|level="202504"|PRODUCT_SHIPPING_API_LEVEL\s*:?=\s*36\b|BOARD_API_LEVEL\s*:?=\s*202504'
+message = "Android 16 vendor API / FCM level (202504) referenced. Android 17 uses the next yearly level (verify: expected 202604). Decide whether the device keeps the old vendor (Treble, keep level) or moves; the QSSI system side must stay compatible with the vendor's FCM."
+
+[[rule]]
+id = "sepolicy-api-pin"
+severity = "info"
+files = ["**/sepolicy/**", "**/*.te", "**/*.cil", "**/BoardConfig*.mk", "**/*.mk"]
+pattern = '202504(\.0)?\b|BOARD_SEPOLICY_VERS'
+message = "SELinux policy pinned to the Android 16 API level. System sepolicy gets a new prebuilts/api level in Android 17 (verify); downstream system_ext/product policy may need new mapping entries."
+
+[[rule]]
+id = "release-config-name"
+severity = "warning"
+files = ["**/*.mk", "**/*.sh", "**/*.py", "**/*.bp", "**/*.json", "**/*.cfg", "**/*.yaml", "**/*.yml"]
+pattern = '\b(TARGET_RELEASE\s*:?=\s*\w+|lunch\s+\S+-(bp\d[a-z]|ap\d[a-z])-\w+|-(bp[1-4]a)-(user|userdebug|eng)\b)'
+message = "Hard-coded Android 16 release config (bp*/ap* or TARGET_RELEASE). Release config names change per release: use the Android 17 release config (see build/release) or trunk_staging."
+
+[[rule]]
+id = "release-flag-reference"
+severity = "info"
+files = ["**/*.bp", "**/*.mk", "**/*.scl", "**/*.textproto"]
+pattern = '\bRELEASE_[A-Z0-9_]+'
+message = "Build release flag referenced. Flags are added/removed/finalized between releases: verify it still exists in Android 17 build/release (unknown flags fail the build)."
+
+[[rule]]
+id = "aconfig-flag-usage"
+severity = "info"
+files = ["**/*.java", "**/*.kt", "**/*.cpp", "**/*.h", "**/*.rs"]
+pattern = '(import\s+(static\s+)?(com\.)?android\.[\w.]*\.[Ff]lags\b|\bFlags\.(\w+)\(\)|com_android_[\w]+_flags::)'
+message = "Platform aconfig flag used. Flags launched in Android 17 are finalized and later removed: guarded code may no longer compile or may now always run."
+
+[[rule]]
+id = "android-mk"
+severity = "warning"
+type = "exists"
+files = ["**/Android.mk"]
+message = "Android.mk (Make) module. Make support keeps shrinking; convert to Android.bp (androidmk tool) or check BUILD_BROKEN_* allowances in Android 17."
+
+[[rule]]
+id = "build-broken-flags"
+severity = "warning"
+files = ["**/BoardConfig*.mk", "**/*.mk"]
+pattern = '\bBUILD_BROKEN_[A-Z_]+\s*:?='
+message = "BUILD_BROKEN_* escape hatch. These are removed over releases; check each still exists in Android 17 build/make."
+
+[[rule]]
+id = "hidl-interface"
+severity = "warning"
+files = ["**/Android.bp", "**/*.hal", "**/manifest*.xml"]
+pattern = '\bhidl_interface\s*\{|format="hidl"|^package\s+[\w.]+@\d+\.\d+;'
+message = "HIDL interface. HIDL is deprecated; new HIDL HALs are rejected by VTS for new launches. Plan AIDL conversion (affects QSSI<->vendor compatibility)."
+
+[[rule]]
+id = "java-version-pin"
+severity = "warning"
+files = ["**/Android.bp"]
+pattern = 'java_version\s*:\s*"(1\.[78]|9|11)"'
+message = "Old java_version pinned. The platform builds with a newer JDK default; old source/target levels may be rejected."
+
+[[rule]]
+id = "shared-user-id"
+severity = "info"
+files = ["**/AndroidManifest.xml"]
+pattern = 'android:sharedUserId='
+message = "sharedUserId is deprecated; check privileged-app and signature permission changes in Android 17."
+
+[[rule]]
+id = "kernel-branch-pin"
+severity = "info"
+files = ["**/*.mk", "**/*.bp", "**/*.sh", "**/*.py", "**/*.xml"]
+pattern = '\bandroid1[56]-\d+\.\d+\b'
+message = "GKI kernel branch of an older release referenced. Cuttlefish and new launches on Android 17 use the Android 17 GKI branch (verify, e.g. android17-6.18); QSSI system code relying on kernel interfaces must be checked."
+
+[[rule]]
+id = "elf-16k-alignment"
+severity = "warning"
+type = "elf_alignment"
+files = ["**/*.so"]
+message = "Prebuilt shared library with LOAD segments aligned below 16 KB. 16 KB page-size devices (and the 16k Cuttlefish targets) cannot load it: rebuild with -Wl,-z,max-page-size=16384."
+
+[[rule]]
+id = "hidden-api-car"
+severity = "info"
+files = ["**/*.java", "**/*.kt"]
+pattern = '\bandroid\.car\.[\w.]*\.(\w+)\.(get|set)\w*Internal\b|Class\.forName\("android\.car\.'
+message = "Hidden/reflective platform or Car API use. Hidden Car APIs change between releases; prefer @SystemApi and re-check against Android 17 CarService."
